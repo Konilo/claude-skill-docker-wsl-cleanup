@@ -221,9 +221,17 @@ Poll `docker info` (in a normal, non-admin shell) every 3 seconds for up to
     }
   ```
 
-  The `*.broken-*` directories will be deletable after the next Windows
-  reboot — leave them alone until then. Once renamed, restart Docker; it
-  starts cleanly with fresh sockets.
+  Once renamed, restart Docker; it starts cleanly with fresh sockets.
+
+  **The `*.broken-*` directories are permanent.** The orphan reparse-point
+  socket files inside them survive reboots and resist `Remove-Item`,
+  `.NET File.Delete`, `fsutil reparsepoint delete`, and even `chkdsk /f`
+  with the kernel-level error 1920 ("file cannot be accessed by the
+  system"). They are 0-byte directory entries with no actual data, do not
+  affect Docker, and do not affect anything else — just cosmetic clutter
+  in `%LOCALAPPDATA%`. Tell the user this, and tell them not to spend
+  time trying to delete them. Prevention (always use `docker desktop stop`
+  in step 3) is the real fix.
 
 - **Docker won't restart, no socket errors:** check `wsl -l -v`. If a distro
   is in a weird state, `wsl --shutdown` again, then start Docker.
