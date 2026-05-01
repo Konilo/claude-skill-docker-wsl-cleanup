@@ -56,30 +56,41 @@ Show what each will delete before the user picks. Run the chosen command
 non-interactively (`-f` to skip the y/N prompt) and report the
 "Total reclaimed space" line.
 
-### 3. Stop Docker Desktop (confirm)
-
-The compaction in step 5 only works while Docker Desktop and all its helpers
-have released the vhdx. Stop these processes if they're running:
-
-- `Docker Desktop` (the tray app)
-- `com.docker.backend`
-- `com.docker.build`
-- `com.docker.dev-envs`
-- `com.docker.extensions`
-- `dockerd`
-- `vpnkit`
-
-In PowerShell:
+After the prune, re-run `docker system df`. Compose-labeled volumes are
+sometimes skipped on the first pass even with `--volumes` (Docker considers
+them "in use by a project" until the project's containers are gone). If the
+`Local Volumes` row still shows non-zero `RECLAIMABLE`, run a follow-up:
 
 ```powershell
-Get-Process "Docker Desktop","com.docker.backend","com.docker.build",`
-            "com.docker.dev-envs","com.docker.extensions","dockerd",`
-            "vpnkit" -ErrorAction SilentlyContinue |
-  Stop-Process -Force
+docker volume prune -af
 ```
 
-Then poll until `Get-Process "Docker Desktop" -ErrorAction SilentlyContinue`
-returns nothing (or after a 30 s timeout, warn but continue).
+Report the additional space reclaimed.
+
+### 3. Stop Docker Desktop gracefully
+
+Run Docker Desktop's own shutdown command — it closes the AF_UNIX sockets
+cleanly:
+
+```powershell
+docker desktop stop
+```
+
+This is the equivalent of right-clicking the tray icon and choosing "Quit
+Docker Desktop". The command returns when Docker is fully down.
+
+**Do not** use `Stop-Process -Force` on Docker processes. Force-killing
+leaves orphan AF_UNIX socket reparse points in `%LOCALAPPDATA%\Docker\run\`
+and `%LOCALAPPDATA%\docker-secrets-engine\` that Windows then refuses to
+access ("file cannot be accessed by the system"), and the next Docker start
+fails with `initializing Inference manager: ...` or
+`initializing Secrets Engine: ...`. Recovery requires renaming the affected
+parent directories or rebooting — `docker desktop stop` avoids the whole
+class of problem.
+
+If `docker desktop stop` is unavailable (very old Docker Desktop, pre-26.x),
+ask the user to right-click the Docker tray icon → "Quit Docker Desktop"
+and wait for the tray icon to disappear.
 
 ### 4. Shut down WSL
 
@@ -112,16 +123,21 @@ Optimize-VHD -Path "<DETECTED_VHDX_PATH>" -Mode Full
 ```
 
 **If `Optimize-VHD` is not available** (Windows Home — the Hyper-V module
-isn't shipped or installable on Home), give them the `diskpart` equivalent
-instead:
+isn't shipped or installable on Home), give them the `diskpart` equivalent.
+**Do not** pipe the diskpart commands via stdin (`@'…'@ | diskpart`) — when
+the calling shell isn't already elevated, UAC spawns a new console for
+diskpart and the stdin pipe is lost; the new console opens at the
+interactive `DISKPART>` prompt instead of running the script. Use a script
+file with `diskpart /s` instead, with **ASCII** encoding (PowerShell 5.1
+defaults to UTF-16 LE which diskpart can't read):
 
 ```powershell
-@"
-select vdisk file=`"<DETECTED_VHDX_PATH>`"
+$f="$env:TEMP\compact_docker.txt"; @'
+select vdisk file="<DETECTED_VHDX_PATH>"
 attach vdisk readonly
 compact vdisk
 detach vdisk
-"@ | diskpart
+'@ | Set-Content $f -Encoding Ascii; diskpart /s $f; Remove-Item $f
 ```
 
 Substitute the actual vhdx path you detected in step 1. Then tell the user,
@@ -131,6 +147,17 @@ verbatim:
 > (Admin) or PowerShell (Admin)), paste the command above, hit Enter, and
 > wait for it to finish. It can take several minutes for a large vhdx.
 > Reply "done" when it's finished, or paste any error you see.
+
+If you want to verify the user actually got an admin shell before they
+paste, give them this check — locale-independent:
+
+```powershell
+([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltinRole]::Administrator)
+```
+
+Should print `True`. Don't use the string form `IsInRole('Administrator')` —
+it's locale-dependent and returns `False` on French/non-English Windows
+even when the shell is genuinely elevated.
 
 Wait for the user to confirm. Do not move on until they do.
 
@@ -158,8 +185,13 @@ Poll `docker info` (in a normal, non-admin shell) every 3 seconds for up to
 
 ## Things to refuse or never do
 
+- Don't `Stop-Process -Force` Docker processes. Use `docker desktop stop`
+  (or ask the user to "Quit Docker Desktop" from the tray). Force-killing
+  leaves orphan AF_UNIX socket reparse points that block the next startup.
 - Don't run `Optimize-VHD` or `diskpart compact vdisk` from a non-admin
-  shell — both will fail with permission errors that confuse the user.
+  shell — both fail with permission errors that confuse the user.
+- Don't pipe diskpart commands via stdin (`@'…'@ | diskpart`). Use
+  `diskpart /s <scriptfile>` instead — see step 5.
 - Don't use `Start-Process -Verb RunAs` to self-elevate. Always defer
   elevation to the user's own terminal.
 - Don't suggest Docker Desktop's "Troubleshoot → Clean / Purge data" button
@@ -170,10 +202,35 @@ Poll `docker info` (in a normal, non-admin shell) every 3 seconds for up to
 
 ## Recovery if something goes wrong
 
-- **Docker won't restart after compaction:** check `wsl -l -v`. If a distro
+- **Docker won't restart, error mentions "Inference manager", "Secrets
+  Engine", or "file cannot be accessed by the system":** orphan AF_UNIX
+  socket reparse points from a previous force-kill. Stop any Docker
+  processes, then rename the offending parent directories (Docker
+  recreates them on next start):
+
+  ```powershell
+  $ts = Get-Date -Format 'yyyyMMdd-HHmmss'
+  Get-ChildItem -LiteralPath "$env:LOCALAPPDATA" -Recurse -Force `
+    -ErrorAction SilentlyContinue -Depth 4 |
+    Where-Object {
+      $_.Attributes -band [System.IO.FileAttributes]::ReparsePoint -and
+      -not $_.PSIsContainer -and
+      ($_.FullName -like '*\Docker\*' -or $_.FullName -like '*docker*')
+    } | Group-Object DirectoryName | ForEach-Object {
+      Rename-Item -LiteralPath $_.Name -NewName "$(Split-Path $_.Name -Leaf).broken-$ts"
+    }
+  ```
+
+  The `*.broken-*` directories will be deletable after the next Windows
+  reboot — leave them alone until then. Once renamed, restart Docker; it
+  starts cleanly with fresh sockets.
+
+- **Docker won't restart, no socket errors:** check `wsl -l -v`. If a distro
   is in a weird state, `wsl --shutdown` again, then start Docker.
+
 - **vhdx appears corrupt** (very rare): the recovery path is Docker
   Desktop → Troubleshoot → "Reset to factory defaults". That rebuilds a
   fresh vhdx but loses all images/containers.
+
 - **Never** delete the vhdx file by hand to "fix" things — Docker Desktop's
   reset is the safe path.

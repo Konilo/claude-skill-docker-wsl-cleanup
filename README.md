@@ -19,11 +19,16 @@ before each destructive step.
 ## What it does
 
 1. Reports the current vhdx size and `docker system df` baseline.
-2. Runs `docker system prune` (your choice of `-a --volumes` or milder).
-3. Stops Docker Desktop and all its helper processes.
+2. Runs `docker system prune` (your choice of `-a --volumes` or milder),
+   plus a follow-up `docker volume prune -af` if any reclaimable volumes
+   remain (Compose-labeled volumes often slip past the first pass).
+3. Shuts down Docker Desktop gracefully via `docker desktop stop` — never
+   force-kills, since that leaves orphan AF_UNIX sockets that break the
+   next startup.
 4. Runs `wsl --shutdown` and verifies all distros are stopped.
-5. Prints the exact admin-PowerShell command to compact the vhdx and waits
-   for you to run it yourself — the skill does not try to self-elevate.
+5. Prints the exact admin-PowerShell command to compact the vhdx
+   (`Optimize-VHD` on Pro/Enterprise, `diskpart /s <script>` on Home) and
+   waits for you to run it yourself — the skill does not try to self-elevate.
 6. Restarts Docker Desktop and waits for it to come back up.
 7. Reports total space freed.
 
