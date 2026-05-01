@@ -185,9 +185,15 @@ Poll `docker info` (in a normal, non-admin shell) every 3 seconds for up to
 
 ## Things to refuse or never do
 
-- Don't `Stop-Process -Force` Docker processes. Use `docker desktop stop`
-  (or ask the user to "Quit Docker Desktop" from the tray). Force-killing
-  leaves orphan AF_UNIX socket reparse points that block the next startup.
+- **Never** `Stop-Process -Force` a Docker process. Use `docker desktop
+  stop` (or `docker desktop stop --force` if needed, or have the user
+  "Quit Docker Desktop" from the tray). Force-killing creates orphan
+  AF_UNIX socket reparse points that the kernel then refuses to touch —
+  no Windows tool can clean them up, not even `chkdsk`. Recovery from
+  this state requires renaming the affected directories, which produces
+  `*.broken-*` folders under `%LOCALAPPDATA%` that are **permanent**.
+  This is the worst durable side effect this skill can produce; treat
+  the "no force-kill" rule as non-negotiable.
 - Don't run `Optimize-VHD` or `diskpart compact vdisk` from a non-admin
   shell — both fail with permission errors that confuse the user.
 - Don't pipe diskpart commands via stdin (`@'…'@ | diskpart`). Use
@@ -204,34 +210,63 @@ Poll `docker info` (in a normal, non-admin shell) every 3 seconds for up to
 
 - **Docker won't restart, error mentions "Inference manager", "Secrets
   Engine", or "file cannot be accessed by the system":** orphan AF_UNIX
-  socket reparse points from a previous force-kill. Stop any Docker
-  processes, then rename the offending parent directories (Docker
-  recreates them on next start):
+  socket reparse points from a previous force-kill. They live in
+  `%LOCALAPPDATA%\Docker\run\` and `%LOCALAPPDATA%\docker-secrets-engine\`
+  and Windows refuses to access them at the kernel level — `Remove-Item`,
+  `.NET File.Delete`, `fsutil reparsepoint delete`, and `chkdsk /f` all
+  fail with error 1920 ("file cannot be accessed by the system").
 
-  ```powershell
-  $ts = Get-Date -Format 'yyyyMMdd-HHmmss'
-  Get-ChildItem -LiteralPath "$env:LOCALAPPDATA" -Recurse -Force `
-    -ErrorAction SilentlyContinue -Depth 4 |
-    Where-Object {
-      $_.Attributes -band [System.IO.FileAttributes]::ReparsePoint -and
-      -not $_.PSIsContainer -and
-      ($_.FullName -like '*\Docker\*' -or $_.FullName -like '*docker*')
-    } | Group-Object DirectoryName | ForEach-Object {
-      Rename-Item -LiteralPath $_.Name -NewName "$(Split-Path $_.Name -Leaf).broken-$ts"
-    }
-  ```
+  Recovery options, ordered by cost:
 
-  Once renamed, restart Docker; it starts cleanly with fresh sockets.
+  1. **Try Docker Desktop → Troubleshoot → "Reset Docker Desktop"** (NOT
+     "Clean / Purge data"). This is a soft reset that re-initializes
+     state without deleting images/volumes. If Docker can open its tray
+     menu at all (sometimes the error happens after the GUI loads), this
+     is the cleanest path — no AppData clutter.
 
-  **The `*.broken-*` directories are permanent.** The orphan reparse-point
-  socket files inside them survive reboots and resist `Remove-Item`,
-  `.NET File.Delete`, `fsutil reparsepoint delete`, and even `chkdsk /f`
-  with the kernel-level error 1920 ("file cannot be accessed by the
-  system"). They are 0-byte directory entries with no actual data, do not
-  affect Docker, and do not affect anything else — just cosmetic clutter
-  in `%LOCALAPPDATA%`. Tell the user this, and tell them not to spend
-  time trying to delete them. Prevention (always use `docker desktop stop`
-  in step 3) is the real fix.
+  2. **Disable the failing feature in Docker Desktop settings.** If
+     "Inference Manager" is the culprit, Settings → Features in
+     development → uncheck "Docker Model Runner" / similar AI features.
+     Same for the Secrets Engine. Then restart Docker — it'll skip
+     binding the broken sockets entirely. Doesn't fix the orphan files
+     but routes around them with no AppData damage. (Requires Docker
+     GUI to open at least far enough for Settings.)
+
+  3. **Last resort: rename the offending parent directories.** Only do
+     this if (1) and (2) didn't work. **WARN THE USER FIRST**, in plain
+     terms: this creates `*.broken-*` directories under `%LOCALAPPDATA%`
+     that **cannot be deleted by any means** — not Remove-Item, not
+     reboot, not chkdsk. They are permanent 0-byte directory entries.
+     They don't break anything functionally, but they accumulate forever
+     if this recovery path is run repeatedly. Get explicit consent
+     before proceeding.
+
+     ```powershell
+     $ts = Get-Date -Format 'yyyyMMdd-HHmmss'
+     Get-ChildItem -LiteralPath "$env:LOCALAPPDATA" -Recurse -Force `
+       -ErrorAction SilentlyContinue -Depth 4 |
+       Where-Object {
+         $_.Attributes -band [System.IO.FileAttributes]::ReparsePoint -and
+         -not $_.PSIsContainer -and
+         ($_.FullName -like '*\Docker\*' -or $_.FullName -like '*docker*')
+       } | Group-Object DirectoryName | ForEach-Object {
+         Rename-Item -LiteralPath $_.Name `
+           -NewName "$(Split-Path $_.Name -Leaf).broken-$ts"
+       }
+     ```
+
+     Once renamed, restart Docker. It'll create fresh sockets in fresh
+     parent dirs and start cleanly. The user is now stuck with the
+     `*.broken-*` dirs forever — tell them this so they don't waste time
+     trying to delete them later.
+
+  **The right answer is prevention.** Step 3 of this skill mandates
+  `docker desktop stop`, which closes AF_UNIX sockets cleanly and never
+  creates orphans. If you ever find yourself reaching for
+  `Stop-Process -Force` on a Docker process — even when something seems
+  hung — stop and try `docker desktop stop --force` first, or wait it
+  out. Force-kill is the *only* way to produce these immortal directories,
+  and there's no recovery from option 3 short of reinstalling Windows.
 
 - **Docker won't restart, no socket errors:** check `wsl -l -v`. If a distro
   is in a weird state, `wsl --shutdown` again, then start Docker.
